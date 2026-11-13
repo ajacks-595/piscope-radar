@@ -387,8 +387,9 @@ These have all bitten us at least once. Apply fixes without re-diagnosing.
   `/api/explain/followup` collapse upstream errors into `"no response from <provider>"`.
   Plumbing the shim's `error` field (and the cloud API vendor's error message)
   through to the frontend would make debugging much easier — known polish opportunity.
-- **GitHub Release pages are deferred** until a larger milestone. Tags exist up to
-  `v1.7.5` (= `main`), but the last GitHub Release page is `v1.4.0`.
+- **GitHub Release pages:** `v1.9.0` (2026-11-13) is the first one. Earlier tags
+  (v1.4.0–v1.7.5) have none. Write release notes from the tag message plus the README,
+  with screenshots linked at `raw/<tag>/docs/screenshots/…`.
 - **Pending Pi-side config (needs sudo, from the 2026-11-08 fixes):** re-run
   `sudo bash install.sh` on the Pi to pick up (a) uvicorn `--no-server-header` in the
   unit and (b) the corrected lighttpd `server.max-request-size = 66560` — the unit is
