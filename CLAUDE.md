@@ -368,6 +368,18 @@ These have all bitten us at least once. Apply fixes without re-diagnosing.
     `immutable` per `?v=VERSION`, so `tests/e2e/lib/cdp.js` disables the HTTP cache —
     otherwise iterating on CSS/JS under one VERSION tests yesterday's files.
 
+14. **The Pi is on Wi-Fi, and NetworkManager can lock itself out.** On 2026-11-14 the
+    access point dropped the Pi (deauth, then ~80 s of association rejects); NetworkManager
+    concluded the stored PSK was wrong (`Activation: failed … reason 'no-secrets'`) and,
+    with no secret agent on a headless box, never retried. The Pi kept running (PiScope
+    kept recording from the local feed) but was unreachable for 21 h until a power cycle.
+    Fixed 2026-11-15 on the Pi (host config, not in this repo): the `wireless` connection
+    has `connection.auth-retries 0` + `connection.autoconnect-retries 0`, and a root
+    `net-watchdog.timer` runs `/usr/local/sbin/net-watchdog` every 2 min (pings the
+    gateway; re-activates the connection on the 2nd miss, restarts NetworkManager on the
+    5th; log: `journalctl -t net-watchdog`). If the Pi vanishes from the LAN, check
+    `journalctl -b -1 -t wpa_supplicant -u NetworkManager` for the same pattern first.
+
 ## Open items / future work
 
 - **1.9.0 is on the Pi (2026-11-11) and released (`main` + tag `v1.9.0`, 2026-11-13).**
