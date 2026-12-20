@@ -39,7 +39,8 @@ def _write_backup(dir_path: Path) -> Optional[Path]:
     # and the dump is never held in memory (the Pi 3 has ~1 GB and no swap).
     partial = target.with_name(target.name + ".partial")
     try:
-        with open(partial, "wb") as fh:
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
             restore.write_backup_zip(db_path, fh, {"created_at.txt": restore.utc_stamp()})
         os.replace(partial, target)
     finally:

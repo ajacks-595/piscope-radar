@@ -188,7 +188,8 @@ def build_summary(
         if watchlist:
             cs = (ac.get("callsign") or "").strip().upper()
             reg = (ac.get("registration") or "").strip().upper()
-            if cs in watchlist or reg in watchlist:
+            hx = (ac.get("hex") or "").strip().upper()
+            if cs in watchlist or reg in watchlist or hx in watchlist:
                 ac = {**ac, "watchlist_match": True}
 
         dist_km = haversine_km(observer_lat, observer_lon, lat, lon)

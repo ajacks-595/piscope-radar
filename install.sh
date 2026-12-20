@@ -140,19 +140,22 @@ mkdir -p "${INSTALL_DIR}"
 # (which doesn't exist yet on a first install). Rotate one generation so re-running
 # the installer to recover doesn't clobber the only good backup with a bad one.
 if [[ -f "${INSTALL_DIR}/piscope.db" ]]; then
-  [[ -f "${INSTALL_DIR}/piscope.db.bak" ]] && mv -f "${INSTALL_DIR}/piscope.db.bak" "${INSTALL_DIR}/piscope.db.bak.1"
-  if python3 - "${INSTALL_DIR}/piscope.db" "${INSTALL_DIR}/piscope.db.bak" <<'PYBACKUP'
+  (
+    umask 077
+    [[ -f "${INSTALL_DIR}/piscope.db.bak" ]] && mv -f "${INSTALL_DIR}/piscope.db.bak" "${INSTALL_DIR}/piscope.db.bak.1"
+    if python3 - "${INSTALL_DIR}/piscope.db" "${INSTALL_DIR}/piscope.db.bak" <<'PYBACKUP'
 import sqlite3, sys
 src, dst = sys.argv[1], sys.argv[2]
 with sqlite3.connect(src) as s, sqlite3.connect(dst) as d:
     s.backup(d)
 PYBACKUP
-  then
-    ok "Existing piscope.db backed up (WAL-safe) to piscope.db.bak"
-  else
-    warn "WAL-safe backup failed; falling back to file copy (may miss the last few seconds)"
-    cp "${INSTALL_DIR}/piscope.db" "${INSTALL_DIR}/piscope.db.bak"
-  fi
+    then
+      ok "Existing piscope.db backed up (WAL-safe) to piscope.db.bak"
+    else
+      warn "WAL-safe backup failed; falling back to file copy (may miss the last few seconds)"
+      cp "${INSTALL_DIR}/piscope.db" "${INSTALL_DIR}/piscope.db.bak"
+    fi
+  )
 fi
 
 # Sync code (deletes stale files in app/static, keeps DB).
@@ -160,9 +163,12 @@ rsync -a --delete "${PROJECT_DIR}/app/" "${INSTALL_DIR}/app/"
 rsync -a --delete "${PROJECT_DIR}/static/" "${INSTALL_DIR}/static/"
 [[ -f "${PROJECT_DIR}/CHECKPOINT.md" ]] && cp "${PROJECT_DIR}/CHECKPOINT.md" "${INSTALL_DIR}/"
 
-# Ensure DB exists and is writeable by service user.
-touch "${INSTALL_DIR}/piscope.db"
+# Ensure DB exists, is owned by service user, and is never world-readable.
+(umask 077 && touch "${INSTALL_DIR}/piscope.db")
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}"
+for dbfile in "${INSTALL_DIR}"/piscope.db*; do
+  [[ -e "${dbfile}" ]] && chmod 600 "${dbfile}"
+done
 
 # ----- 3. Python virtual environment ----------------------------------------
 log "Creating / refreshing Python virtualenv"
@@ -306,6 +312,8 @@ location /piscope/ws {
     proxy_set_header Upgrade \$http_upgrade;
     proxy_set_header Connection "upgrade";
     proxy_set_header Host \$host;
+    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto \$scheme;
     proxy_read_timeout 1d;
     proxy_send_timeout 1d;
 }
@@ -316,7 +324,8 @@ location /piscope {
     proxy_set_header Host \$host;
     proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto \$scheme;
-    client_max_body_size 25m;
+    proxy_buffering off;
+    client_max_body_size 65m;
 }
 EOF
 

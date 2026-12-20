@@ -41,6 +41,16 @@ MAX_WS_SUBSCRIBERS = 100
 # Seconds an aircraft must be out of coverage before its trail is dropped and its
 # military/emergency/watchlist alert de-dup re-arms.
 REARM_GRACE_S = 120
+# Debounce for clearing an active emergency alert when an aircraft reports an
+# explicit non-emergency squawk (single-frame Mode-S glitches / squawk=None no
+# longer spam emergency + emergency_resolved).
+_EMERGENCY_CLEAR_S = 15.0
+_MAX_ENRICH_PENDING = 1024
+_MERGE_FIELDS = (
+    "lat", "lon", "callsign", "registration", "type_code", "category",
+    "altitude_baro", "altitude_geom", "ground_speed", "ias", "tas", "mach",
+    "track", "mag_heading", "true_heading", "baro_rate", "geom_rate", "rssi",
+)
 # NB: validate_external_url is imported from _http above (shared with webhooks.py
 # to avoid an import cycle). feed's callers use the default resolve=False — the
 # feed URL is admin-set and polled every cycle, so no per-poll DNS lookup.
@@ -96,6 +106,8 @@ class FeedService:
         # bus events with the squawk's lifetime when the aircraft drops the
         # emergency code (or leaves coverage).
         self._emergency_started_at: dict[str, float] = {}
+        # First poll where an active emergency reported an explicit normal squawk.
+        self._emergency_clear_since: dict[str, float] = {}
         # Last poll each notified hex was in coverage — drives the re-arm grace.
         self._notified_last_seen: dict[str, float] = {}
 
@@ -140,7 +152,7 @@ class FeedService:
     async def start(self) -> None:
         if self._task is not None:
             return
-        self._client = httpx.AsyncClient(timeout=8.0)
+        self._client = httpx.AsyncClient(timeout=8.0, follow_redirects=False)
         self._stop.clear()
         self._seed_daily_counters()
         self._task = asyncio.create_task(self._run(), name="feed-poll-loop")
@@ -199,11 +211,15 @@ class FeedService:
             try:
                 if self._enrich_pending:
                     hex_id = self._enrich_pending.pop()
-                    self._enriched_hexes.set(hex_id, True)
                     try:
                         result = await hexdb_service.lookup(hex_id)
                     except Exception:
                         result = None
+                    # Only mark enriched once lookup() returned a definite result
+                    # (dict or {}), not None (transient 429/5xx/network failure),
+                    # so transient errors can be retried after hexdb backoff expires.
+                    if result is not None:
+                        self._enriched_hexes.set(hex_id, True)
                     if result:
                         icao_type = (result.get("icao_type_code") or "").strip().upper()
                         if icao_type:
@@ -528,32 +544,49 @@ class FeedService:
         type_counts_this_poll: dict[str, int] = {}
         rare_fired_this_poll: set[str] = set()
         known_types = insights_store.ensure_known_types()
+        # Pass 1: parse and deduplicate across all feeds BEFORE aggregating stats
+        # or firing alerts. Previously, multi-feed duplicates double-counted
+        # heatmap/polar/type metrics, let a partial feed clobber non-null fields,
+        # and caused emergency/emergency_resolved spam when two feeds disagreed on
+        # squawk in the same poll.
+        for row in all_rows:
+            ac = aircraft_from_wire(row, now_ts)
+            if not ac:
+                continue
+            existing = new_store.get(ac.hex)
+            if existing is not None:
+                for field in _MERGE_FIELDS:
+                    if getattr(ac, field) is None and getattr(existing, field) is not None:
+                        setattr(ac, field, getattr(existing, field))
+                if not ac.squawk and existing.squawk:
+                    ac.squawk = existing.squawk
+                elif existing.is_emergency_squawk and not ac.is_emergency_squawk:
+                    ac.squawk = existing.squawk
+                    ac.emergency = existing.emergency
+                if existing.military_db:
+                    ac.military_db = True
+                if existing.military and not ac.military:
+                    ac.military = True
+                    ac.military_reason = ac.military_reason or existing.military_reason
+                if ac.on_ground is False and existing.on_ground and ac.altitude_baro is None:
+                    ac.on_ground = existing.on_ground
+            if not ac.military:
+                # dbFlags is only set by receivers with an aircraft database; apply
+                # the notable panel's hex-range / callsign rules so live alerts see
+                # the same military aircraft the analytics do.
+                mil_label = notable_store.live_military_label(ac.hex, ac.callsign)
+                if mil_label:
+                    ac.military = True
+                    ac.military_reason = mil_label
+            if ac.distance_nm is None and ac.lat is not None and ac.lon is not None \
+                    and receiver_lat is not None and receiver_lon is not None:
+                ac.distance_nm = haversine_nm(receiver_lat, receiver_lon, ac.lat, ac.lon)
+            new_store[ac.hex] = ac
+
+        poll_aircraft = list(new_store.values())
         sql_started = time.time()
         with settings_store.batch() as poll_conn:
-            for row in all_rows:
-                ac = aircraft_from_wire(row, now_ts)
-                if not ac:
-                    continue
-                if not ac.military:
-                    # dbFlags is only set by receivers with an aircraft database; apply
-                    # the notable panel's hex-range / callsign rules so live alerts see
-                    # the same military aircraft the analytics do.
-                    mil_label = notable_store.live_military_label(ac.hex, ac.callsign)
-                    if mil_label:
-                        ac.military = True
-                        ac.military_reason = mil_label
-                poll_aircraft.append(ac)
-                # If two feeds report the same hex, the later one wins. Preserve the position
-                # iff the newer report omits lat/lon (a mode-S–only echo over an ADS-B fix).
-                existing = new_store.get(ac.hex)
-                if existing is not None and ac.lat is None:
-                    ac.lat = existing.lat
-                    ac.lon = existing.lon
-                if ac.distance_nm is None and ac.lat is not None and ac.lon is not None \
-                        and receiver_lat is not None and receiver_lon is not None:
-                    ac.distance_nm = haversine_nm(receiver_lat, receiver_lon, ac.lat, ac.lon)
-                new_store[ac.hex] = ac
-
+            for ac in poll_aircraft:
                 if ac.lat is not None and ac.lon is not None:
                     trail = self.trails.get(ac.hex)
                     if trail is None:
@@ -601,20 +634,13 @@ class FeedService:
                     if code not in known_types and code not in rare_fired_this_poll:
                         is_new_type = True
                         rare_fired_this_poll.add(code)
-                elif self._enriched_hexes.get(ac.hex) is None:
-                    # Queue this hex for background type enrichment via hexdb.
-                    # .get() (not `in`) so a hex still in view refreshes its LRU recency.
+                elif self._enriched_hexes.get(ac.hex) is None and len(self._enrich_pending) < _MAX_ENRICH_PENDING:
+                    # Queue this hex for background type enrichment via hexdb (capped).
                     self._enrich_pending.add(ac.hex)
 
                 ac_dict = ac.to_json()
 
                 # Event emission (de-duped — re-armed when aircraft leaves coverage below).
-                # Critical: pass `conn=poll_conn` so the event write happens inside our batch
-                # transaction. Opening a fresh connection here would deadlock against our own
-                # write lock until busy_timeout (5 s) fires per event.
-                # `ac`/`ac_dict` are bound as defaults: the closure runs within this
-                # iteration, but binding makes that explicit (no late-binding B023)
-                # and gives the type checker the narrowed, non-None `ac`.
                 def _fire(kind: str, payload: dict[str, Any], ac: Aircraft = ac,
                           ac_dict: dict[str, Any] = ac_dict) -> None:
                     events_store.record_event(
@@ -622,9 +648,6 @@ class FeedService:
                         distance_nm=ac.distance_nm, payload=payload, conn=poll_conn,
                     )
                     webhooks_service.fan_out(kind, ac_dict)
-                    # Live SSE channel for dashboards (iter 9.3). publish() is
-                    # synchronous + non-blocking; failures are swallowed inside
-                    # so the poll loop never trips on bus issues.
                     try:
                         events_bus.publish(
                             kind, hex=ac.hex, lat=ac.lat, lon=ac.lon,
@@ -645,38 +668,42 @@ class FeedService:
                     self._daily_military.add(ac.hex)
                     _fire("military", {"type_code": ac.type_code, "altitude": ac.altitude_baro,
                                         "reason": ac.military_reason})
-                if ac.is_emergency_squawk and ac.hex not in self._notified_emergency:
-                    self._notified_emergency.add(ac.hex)
-                    self._daily_emergencies.add(ac.hex)
-                    self._emergency_started_at[ac.hex] = now_ts
-                    _fire("emergency", {"squawk": ac.squawk, "altitude": ac.altitude_baro,
-                                         "lat": ac.lat, "lon": ac.lon, "type_code": ac.type_code})
-                elif (not ac.is_emergency_squawk) and ac.hex in self._notified_emergency:
-                    # Squawk has reverted to a normal code while still in coverage.
-                    started = self._emergency_started_at.pop(ac.hex, None)
-                    duration = (now_ts - started) if started else None
-                    self._notified_emergency.discard(ac.hex)
-                    try:
-                        events_bus.publish(
-                            "emergency_resolved", hex=ac.hex, lat=ac.lat, lon=ac.lon,
-                            data={
-                                "callsign": ac.callsign,
-                                "registration": ac.registration,
-                                "type_code": ac.type_code,
-                                "duration_s": round(duration, 1) if duration is not None else None,
-                                "reason": "squawk_normalised",
-                            },
-                        )
-                    except Exception as exc:
-                        log.warning("emergency_resolved publish failed: %s", exc)
+                if ac.is_emergency_squawk:
+                    self._emergency_clear_since.pop(ac.hex, None)
+                    if ac.hex not in self._notified_emergency:
+                        self._notified_emergency.add(ac.hex)
+                        self._daily_emergencies.add(ac.hex)
+                        self._emergency_started_at[ac.hex] = now_ts
+                        _fire("emergency", {"squawk": ac.squawk, "altitude": ac.altitude_baro,
+                                             "lat": ac.lat, "lon": ac.lon, "type_code": ac.type_code})
+                elif ac.hex in self._notified_emergency and (ac.squawk or "").strip():
+                    # Only resolve after an explicit non-empty normal squawk persists
+                    # across _EMERGENCY_CLEAR_S — ignores squawk=None frames and brief flickers.
+                    first_clear = self._emergency_clear_since.setdefault(ac.hex, now_ts)
+                    if (now_ts - first_clear) >= _EMERGENCY_CLEAR_S:
+                        self._emergency_clear_since.pop(ac.hex, None)
+                        started = self._emergency_started_at.pop(ac.hex, None)
+                        duration = (now_ts - started) if started else None
+                        self._notified_emergency.discard(ac.hex)
+                        try:
+                            events_bus.publish(
+                                "emergency_resolved", hex=ac.hex, lat=ac.lat, lon=ac.lon,
+                                data={
+                                    "callsign": ac.callsign,
+                                    "registration": ac.registration,
+                                    "type_code": ac.type_code,
+                                    "duration_s": round(duration, 1) if duration is not None else None,
+                                    "reason": "squawk_normalised",
+                                },
+                            )
+                        except Exception as exc:
+                            log.warning("emergency_resolved publish failed: %s", exc)
                 if watchlist and ac.hex not in self._notified_watchlist:
                     tokens = {t.upper() for t in [ac.callsign, ac.registration, ac.hex] if t}
                     if tokens & set(watchlist):
                         self._notified_watchlist.add(ac.hex)
                         _fire("watchlist", {"type_code": ac.type_code, "altitude": ac.altitude_baro})
                 if is_new_type:
-                    # "rare" only fires after the type has had at least a few seconds to settle —
-                    # avoids alerting on the very first poll of every fresh install.
                     if time.time() - self.start_time > 30:
                         _fire("rare", {"type_code": ac.type_code, "altitude": ac.altitude_baro})
 
@@ -723,6 +750,7 @@ class FeedService:
                     # Coverage-loss resolves a still-active emergency. Other
                     # event kinds (military, watchlist) just re-arm silently.
                     if s_set is self._notified_emergency:
+                        self._emergency_clear_since.pop(h, None)
                         started = self._emergency_started_at.pop(h, None)
                         duration = (now_ts - started) if started else None
                         try:
@@ -853,6 +881,7 @@ class FeedService:
         self._notified_emergency.clear()
         self._notified_watchlist.clear()
         self._emergency_started_at.clear()
+        self._emergency_clear_since.clear()
         self._notified_last_seen.clear()
         self.aircraft = {}
         self.trails.clear()
@@ -864,7 +893,7 @@ class FeedService:
         # _async so the blocking getaddrinfo doesn't stall the event loop.
         base = (await validate_external_url_async(base_url, resolve=True)).rstrip("/")
         url = f"{base}/data/aircraft.json"
-        async with httpx.AsyncClient(timeout=6.0) as client:
+        async with httpx.AsyncClient(timeout=6.0, follow_redirects=False) as client:
             r = await client.get(url)
             r.raise_for_status()
             data = r.json()

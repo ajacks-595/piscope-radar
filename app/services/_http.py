@@ -75,18 +75,24 @@ def _embedded_ipv4(ip: _IP) -> Optional[ipaddress.IPv4Address]:
 def _ip_block_reason(ip: _IP) -> Optional[str]:
     """Why this literal IP is refused, or None if it's allowed.
 
-    IPv4 addresses embedded in IPv6 (``::ffff:169.254.169.254`` and friends) are
-    unwrapped and checked recursively. Python < 3.13 does not classify a mapped
-    link-local address as link-local, and the mapped Alibaba metadata address is
-    in no stdlib category on any version, so both reached httpx before
-    (2026-11-08 P1-2). Unspecified (0.0.0.0, ::) and multicast are refused too:
-    neither is a legitimate fetch target. Loopback and private ranges stay
-    allowed on purpose (local tar1090, LAN webhook receivers)."""
+    IPv4 addresses embedded in IPv6 (``::ffff:169.254.169.254`` and friends,
+    including Teredo ``2001:0000::/32``) are unwrapped and checked recursively.
+    Python < 3.13 does not classify a mapped link-local address as link-local,
+    and the mapped Alibaba metadata address is in no stdlib category on any
+    version, so both reached httpx before (2026-11-08 P1-2). Unspecified
+    (0.0.0.0, ::) and multicast are refused too: neither is a legitimate fetch
+    target. Loopback and private ranges stay allowed on purpose (local tar1090,
+    LAN webhook receivers)."""
     inner = _embedded_ipv4(ip)
     if inner is not None:
         reason = _ip_block_reason(inner)
         if reason:
             return f"{reason} (via {ip})"
+    if isinstance(ip, ipaddress.IPv6Address) and ip.teredo is not None:
+        for t_ip in ip.teredo:
+            reason = _ip_block_reason(t_ip)
+            if reason:
+                return f"{reason} (via teredo {ip})"
     if ip.is_unspecified:
         return "unspecified"
     if ip.is_multicast:
@@ -148,6 +154,12 @@ def validate_external_url(raw: str, *, resolve: bool = False) -> str:
     parsed = urlparse(raw)
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"Unsupported scheme: {parsed.scheme!r}; only http/https are allowed")
+    # Reject backslashes in the authority — urlparse and httpx/proxies disagree
+    # on `http://169.254.169.254\@example.com/`.
+    if "://" in raw:
+        authority = raw.split("://", 1)[1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if "\\" in authority:
+            raise ValueError("URL authority must not contain backslashes")
     try:
         parsed.port   # raises ValueError on a non-numeric / out-of-range port
     except ValueError:
@@ -217,6 +229,7 @@ async def get_client() -> httpx.AsyncClient:
                 timeout=httpx.Timeout(8.0, connect=4.0),
                 headers={"User-Agent": build_user_agent()},
                 limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                follow_redirects=False,
             )
     return _CLIENT
 

@@ -30,7 +30,7 @@ def allow(name: str, *, limit: int, window_s: float) -> bool:
     Returns True (and counts the hit) if fewer than ``limit`` hits have landed in
     the trailing ``window_s`` seconds; returns False without counting once the
     window is full, so a sustained flood stays capped at ``limit`` per window."""
-    now = time.time()
+    now = time.monotonic()
     dq = _BUCKETS.get(name)
     if dq is None:
         dq = deque()

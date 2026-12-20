@@ -53,7 +53,7 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
 
 # Version stamp. Bump whenever you ship a notable user-facing change — the frontend reads
 # this via /piscope/api/version and pops a "✨ What's new" toast on first load after a bump.
-VERSION = "1.9.0"
+VERSION = "1.9.1"
 
 app = FastAPI(title="PiScope Radar", version=VERSION, lifespan=lifespan)
 
@@ -160,7 +160,7 @@ async def _host_guard_and_headers(request, call_next):
     # Versioned static assets (the ?v=<VERSION> stamp from the index route) are
     # immutable by construction — a release bump changes the URL. Long-cache them
     # so reloads stop re-validating every asset against the Pi.
-    if request.url.path.startswith("/piscope/static/") and "v" in request.query_params:
+    if response.status_code == 200 and request.url.path.startswith("/piscope/static/") and "v" in request.query_params:
         response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
     # HTML served straight off the static mount (/piscope/static/index.html — StaticFiles
     # serves the whole directory) renders the full app but skipped the /piscope route's
@@ -235,7 +235,9 @@ def _csp_header(script_nonce: Optional[str] = None, *, script_self_only: bool = 
 # a short TTL so we don't re-hash the static dir on every poll.
 
 _SHELL_FILES = ("index.html", "app.js", "app.css", "themes.css", "radar.js",
-                "manifest.webmanifest", "sw.js", "icons/aircraft.svg", "icons/piscope.svg")
+                "manifest.webmanifest", "sw.js", "icons/aircraft.svg", "icons/piscope.svg",
+                "data/airports.json", "vendor/leaflet/leaflet.css",
+                "vendor/leaflet/leaflet.js", "vendor/leaflet.heat/leaflet-heat.js")
 _SW_CACHE_TAG_CACHE: dict[str, tuple[float, str]] = {}
 _SW_CACHE_TAG_TTL_S = 60.0
 

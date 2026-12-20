@@ -47,6 +47,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
 
@@ -72,13 +73,20 @@ MAX_REQUEST_BYTES = MAX_PROMPT_BYTES + 4096   # JSON overhead
 # Bound concurrent `claude` subprocesses — each is a full node process, and this
 # runs on the dev box, not a server farm. Excess /generate calls queue on this.
 MAX_CONCURRENT = int(os.environ.get("SHIM_MAX_CONCURRENT") or 2)
+ACQUIRE_TIMEOUT = float(os.environ.get("SHIM_ACQUIRE_TIMEOUT") or 10.0)
 _CLAUDE_SEM = threading.BoundedSemaphore(MAX_CONCURRENT)
+_VERSION_TTL_SECONDS = 300.0
+_VERSION_LOCK = threading.Lock()
+_VERSION_CACHE: tuple[float, Optional[str]] = (0.0, None)
 
 
 def _is_loopback_bind(host: str) -> bool:
-    """True if the bind address is loopback-only (so no token is acceptable)."""
+    """True if the bind address is loopback-only (so no token is acceptable).
+    Empty string is NOT loopback — socket.bind(('', port)) binds all interfaces."""
     h = (host or "").strip()
-    if h in ("localhost", ""):
+    if not h:
+        return False
+    if h == "localhost":
         return True
     try:
         return ipaddress.ip_address(h).is_loopback
@@ -89,17 +97,26 @@ def _is_loopback_bind(host: str) -> bool:
 # --- Subprocess helpers -----------------------------------------------------
 
 def _claude_version() -> Optional[str]:
+    global _VERSION_CACHE
+    now = time.monotonic()
+    with _VERSION_LOCK:
+        cached_at, cached_ver = _VERSION_CACHE
+        if cached_at > 0 and (now - cached_at) < _VERSION_TTL_SECONDS:
+            return cached_ver
     bin_path = shutil.which(CLAUDE_BIN)
-    if not bin_path:
-        return None
-    try:
-        out = subprocess.run(
-            [bin_path, "--version"],
-            capture_output=True, text=True, timeout=5,
-        )
-        return (out.stdout or "").strip().splitlines()[0] if out.stdout else None
-    except Exception:
-        return None
+    ver: Optional[str] = None
+    if bin_path:
+        try:
+            out = subprocess.run(
+                [bin_path, "--version"],
+                capture_output=True, text=True, timeout=5,
+            )
+            ver = (out.stdout or "").strip().splitlines()[0] if out.stdout else None
+        except Exception:
+            ver = None
+    with _VERSION_LOCK:
+        _VERSION_CACHE = (now, ver)
+    return ver
 
 
 # Environment passed to `claude`: just enough to find its binary, config and OAuth
@@ -142,27 +159,33 @@ def _run_claude(prompt: str) -> tuple[Optional[str], Optional[str]]:
     if CLAUDE_MODEL:
         args += ["--model", CLAUDE_MODEL]
     # Concurrency cap: don't fork unbounded node processes if many requests land
-    # at once. Acquire before spawning; release in finally.
-    _CLAUDE_SEM.acquire()
+    # at once. Wait briefly rather than parking worker threads forever.
+    if not _CLAUDE_SEM.acquire(timeout=ACQUIRE_TIMEOUT):
+        return None, "busy: too many concurrent requests"
+    proc: Optional[subprocess.Popen[str]] = None
     try:
         # start_new_session puts claude (and any node helpers it spawns) in their
-        # own process group, so a timeout can kill the WHOLE tree — otherwise
-        # subprocess.run only kills the direct child and node helpers linger.
-        proc = subprocess.run(
+        # own process group, so a timeout can kill the WHOLE tree via proc.pid
+        # (TimeoutExpired has no .pid attribute, so subprocess.run cannot do this).
+        proc = subprocess.Popen(
             args,
-            input=prompt,
-            capture_output=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=TIMEOUT_SECONDS,
             start_new_session=True,
             env=_child_env(),
         )
-    except subprocess.TimeoutExpired as exc:
-        pid = getattr(exc, "pid", None)
-        if pid:
+        stdout, stderr = proc.communicate(input=prompt, timeout=TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        if proc is not None:
             try:
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
+                os.killpg(proc.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
                 pass
         return None, f"claude timed out after {TIMEOUT_SECONDS}s"
     except FileNotFoundError:
@@ -170,10 +193,10 @@ def _run_claude(prompt: str) -> tuple[Optional[str], Optional[str]]:
     finally:
         _CLAUDE_SEM.release()
     if proc.returncode != 0:
-        err = (proc.stderr or "").strip()[:500] or f"exit {proc.returncode}"
+        err = (stderr or "").strip()[:500] or f"exit {proc.returncode}"
         log.warning("claude exited %d: %s", proc.returncode, err)
         return None, f"claude exited {proc.returncode}: {err}"
-    text = (proc.stdout or "").strip()
+    text = (stdout or "").strip()
     if not text:
         return None, "claude returned empty output"
     return text, None
@@ -237,7 +260,6 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True,
                 "version": _claude_version() or "",
                 "model": CLAUDE_MODEL or "(default)",
-                "bin": bin_path,
             })
             return
         self._send_json(404, {"error": "not found"})
@@ -266,6 +288,8 @@ class Handler(BaseHTTPRequestHandler):
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             self._send_json(400, {"error": f"invalid JSON: {exc}"}); return
 
+        if not isinstance(body, dict):
+            self._send_json(400, {"error": "JSON body must be an object"}); return
         prompt = body.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             self._send_json(400, {"error": "prompt required (non-empty string)"}); return
@@ -274,8 +298,8 @@ class Handler(BaseHTTPRequestHandler):
 
         text, err = _run_claude(prompt)
         if err:
-            # 502 — we're an upstream proxy and the upstream (claude) failed.
-            self._send_json(502, {"error": err})
+            status = 503 if err.startswith("busy:") else 502
+            self._send_json(status, {"error": err})
             return
         self._send_json(200, {"text": text})
 

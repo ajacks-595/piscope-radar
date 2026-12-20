@@ -24,9 +24,18 @@ PrivateDevices=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 RestrictNamespaces=true
+RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
+RemoveIPC=true
+CapabilityBoundingSet=
+UMask=0077
 # Node's JIT needs W+X memory, so MDWE must stay off for the claude binary.
 # systemd directives can't have trailing comments on the same line — keep the
 # explanation up here.

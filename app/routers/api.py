@@ -328,8 +328,16 @@ async def test_connection(body: dict[str, str] = Body(default={})) -> Any:
         raise HTTPException(status_code=400, detail="No tar1090 URL provided")
     try:
         result = await feed_service.test_connection(url)
+    except ValueError as exc:
+        log.info("tar1090 test_connection blocked/invalid: %s", exc)
+        return JSONResponse(status_code=200, content={"ok": False, "error": "Invalid or blocked URL"})
+    except httpx.TimeoutException:
+        return JSONResponse(status_code=200, content={"ok": False, "error": "Connection timed out"})
+    except httpx.ConnectError:
+        return JSONResponse(status_code=200, content={"ok": False, "error": "Could not connect to host"})
     except Exception as exc:
-        return JSONResponse(status_code=200, content={"ok": False, "error": str(exc)})
+        log.warning("tar1090 test_connection failed: %s", exc)
+        return JSONResponse(status_code=200, content={"ok": False, "error": "Connection test failed"})
     return result
 
 
@@ -340,12 +348,12 @@ async def test_connection(body: dict[str, str] = Body(default={})) -> Any:
 _TILE_CACHE = LRUCache(max_size=1024)
 # Reject obviously bogus coords before they hit upstream.
 _MAX_ZOOM = 14
-_MAX_INDEX = 1 << _MAX_ZOOM
+_MAX_TILE_BYTES = 512 * 1024
 
 
 @router.get("/tiles/openaip/{z}/{x}/{y}.png")
 async def openaip_tile(z: int, x: int, y: int) -> Response:
-    if not (0 <= z <= _MAX_ZOOM and 0 <= x < _MAX_INDEX and 0 <= y < _MAX_INDEX):
+    if not (0 <= z <= _MAX_ZOOM and 0 <= x < (1 << z) and 0 <= y < (1 << z)):
         raise HTTPException(status_code=400, detail="Tile coordinates out of range")
     api_key = (settings_store.get("openaip_api_key") or "").strip()
     if not api_key:
@@ -354,6 +362,8 @@ async def openaip_tile(z: int, x: int, y: int) -> Response:
     cached = _TILE_CACHE.get(key)
     if cached is not None:
         return Response(content=cached, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+    if not ratelimit.allow("openaip", limit=300, window_s=60.0):
+        raise HTTPException(status_code=429, detail="Tile rate limit exceeded; try again shortly")
     url = f"https://api.tiles.openaip.net/api/data/openaip/{z}/{x}/{y}.png?apiKey={api_key}"
     try:
         client = await get_client()
@@ -367,6 +377,8 @@ async def openaip_tile(z: int, x: int, y: int) -> Response:
     if r.status_code != 200:
         raise HTTPException(status_code=r.status_code, detail="OpenAIP returned non-200")
     data = r.content
+    if len(data) > _MAX_TILE_BYTES:
+        raise HTTPException(status_code=502, detail="OpenAIP tile exceeds size limit")
     _TILE_CACHE.set(key, data)
     return Response(content=data, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
@@ -408,8 +420,11 @@ async def replay_timeline(max_points: int = 600) -> dict[str, Any]:
 
 @router.get("/replay/at")
 async def replay_at(ts: float) -> dict[str, Any]:
-    # snapshot_nearest does an ABS(ts-?) scan + zlib-decompress + JSON-parse of
-    # the matched blob — offload so a replay scrub can't hitch the live feed.
+    if not math.isfinite(ts):
+        raise HTTPException(status_code=400, detail="Invalid timestamp")
+    if not ratelimit.allow("replay", limit=120, window_s=60.0):
+        raise HTTPException(status_code=429, detail="Replay rate limit exceeded; try again shortly")
+    # Offload zlib-decompress + JSON-parse so a replay scrub can't hitch the live feed.
     snap = await run_in_threadpool(events_store.snapshot_nearest, ts)
     if snap is None:
         raise HTTPException(status_code=404, detail="No snapshot found")
@@ -538,16 +553,19 @@ async def analytics_aircraft(hex_id: str) -> dict[str, Any]:
 
 
 @router.get("/analytics/export")
-async def analytics_export(kind: str = "daily") -> Response:
-    """Download analytics as CSV. `kind=daily` (per-day traffic) or
+async def analytics_export(request: Request, kind: str = "daily") -> Response:
+    """Download analytics as streamed CSV. `kind=daily` (per-day traffic) or
     `kind=sightings` (the full per-(hex, day) ledger)."""
-    try:
-        csv_text = await run_in_threadpool(analytics_store.export_csv, kind)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    site = request.headers.get("sec-fetch-site")
+    if site is not None and site not in ("same-origin", "none"):
+        raise HTTPException(status_code=403, detail="Cross-site export refused")
+    if kind not in ("daily", "sightings"):
+        raise HTTPException(status_code=400, detail="kind must be 'daily' or 'sightings'")
+    if not ratelimit.allow("analytics_export", limit=10, window_s=600.0):
+        raise HTTPException(status_code=429, detail="Export rate limit exceeded; try again later")
     fname = f"piscope-analytics-{kind}-{time.strftime('%Y%m%d')}.csv"
-    return Response(
-        content=csv_text,
+    return StreamingResponse(
+        analytics_store.iter_export_csv(kind),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{fname}"'},
     )
@@ -592,7 +610,7 @@ async def save_webhooks(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
 async def test_webhook(body: WebhookTestBody) -> dict[str, Any]:
     """Send a sample notification to a single webhook so the user can verify their setup."""
     from ..services import webhooks as webhooks_service
-    from ..services._http import validate_external_url
+    from ..services._http import validate_external_url_async
     ep = {
         "kind": (body.kind or "generic").lower(),
         "url": body.url or "",
@@ -602,13 +620,22 @@ async def test_webhook(body: WebhookTestBody) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Invalid URL")
     # Surface the SSRF guard's verdict here rather than letting _post_one swallow it —
     # otherwise the "Test" button reports success for a URL we actually refused to hit.
+    # _async so slow/dead DNS never stalls the event loop.
     try:
-        validate_external_url(ep["url"], resolve=True)
+        await validate_external_url_async(ep["url"], resolve=True)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"URL blocked: {exc}")
     sample_ac = {"display_name": "SAMPLE", "hex": "abcdef", "type_code": "A320",
                  "distance_nm": 12.3, "squawk": "1234", "altitude_baro": 35000}
-    await webhooks_service._post_one(ep, "Test alert from PiScope Radar — webhook is working.", sample_ac)
+    res = await webhooks_service._post_one(
+        ep, "Test alert from PiScope Radar — webhook is working.", sample_ac,
+        skip_validate=True,
+    )
+    if res is None:
+        return {"ok": True}
+    ok, err = res
+    if not ok:
+        return {"ok": False, "error": err or "delivery failed"}
     return {"ok": True}
 
 
@@ -767,7 +794,8 @@ async def export_db(request: Request) -> Response:
     from starlette.background import BackgroundTask
 
     # The UI downloads this same-origin; nothing legitimate pulls it cross-site.
-    if request.headers.get("sec-fetch-site") == "cross-site":
+    site = request.headers.get("sec-fetch-site")
+    if site is not None and site not in ("same-origin", "none"):
         raise HTTPException(status_code=403, detail="Cross-site export refused")
     db_path = Path(settings_store.DB_PATH)
     if not db_path.exists():
@@ -816,9 +844,40 @@ async def import_db(request: Request, file: UploadFile = File(...)) -> dict[str,
     if size > MAX_IMPORT_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail=(
             f"Backup file is larger than {MAX_IMPORT_UPLOAD_BYTES // (1024 * 1024)} MB"))
-    if _IMPORT_LOCK.locked():
-        raise HTTPException(status_code=429, detail="An import is already running")
-    async with _IMPORT_LOCK:
+    def _swap_restored_db() -> None:
+        import os
+        if db_path.exists():
+            # Flush the old WAL into the main file, then snapshot it as a recovery point so a
+            # mistaken import is reversible and the .bak is internally consistent. Best-effort.
+            try:
+                old = sqlite3.connect(db_path)
+                try:
+                    old.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                finally:
+                    old.close()
+                bak_path = db_path.with_name(db_path.name + ".pre-import.bak")
+                shutil.copy2(db_path, bak_path)
+                os.chmod(bak_path, 0o600)
+            except (sqlite3.Error, OSError) as exc:
+                log.warning("pre-import backup failed (continuing with restore): %s", exc)
+        # Remove stale WAL/SHM sidecars before AND after the rename so no concurrent
+        # reader can pair the new inode with an unrelated old WAL.
+        sidecars = [db_path.with_name(s) for s in (db_path.name + "-wal", db_path.name + "-shm")]
+        for sc in sidecars:
+            sc.unlink(missing_ok=True)
+        # Atomically replace the live DB. Path.replace is a single rename — never leaves
+        # a window with no database at all.
+        tmp_path.replace(db_path)
+        for sc in sidecars:
+            sc.unlink(missing_ok=True)
+        # Re-apply schema/pragmas/migrations, then drop the now-stale in-memory caches so
+        # reads reflect the restored data rather than the pre-import values.
+        settings_store.init_db()
+        settings_store.reload_cache()
+
+    if _IMPORT_LOCK.locked() or _EXPORT_LOCK.locked():
+        raise HTTPException(status_code=429, detail="An import or export is already running")
+    async with _IMPORT_LOCK, _EXPORT_LOCK:
         db_path = Path(settings_store.DB_PATH)
         tmp_path = db_path.with_name(db_path.name + ".import.tmp")
         # Heavy (whole-DB rebuild) → worker thread, so the feed / WS / SSE keep going.
@@ -833,30 +892,7 @@ async def import_db(request: Request, file: UploadFile = File(...)) -> dict[str,
         # Pause the feed so nothing writes while we swap the file out from under it.
         await feed_service.stop()
         try:
-            if db_path.exists():
-                # Flush the old WAL into the main file, then snapshot it as a recovery point so a
-                # mistaken import is reversible and the .bak is internally consistent. Best-effort.
-                try:
-                    old = sqlite3.connect(db_path)
-                    try:
-                        old.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    finally:
-                        old.close()
-                    shutil.copy2(db_path, db_path.with_name(db_path.name + ".pre-import.bak"))
-                except (sqlite3.Error, OSError) as exc:
-                    log.warning("pre-import backup failed (continuing with restore): %s", exc)
-            # Atomically replace the live DB. Path.replace is a single rename — unlike the old
-            # unlink-then-rename it never leaves a window with no database at all.
-            tmp_path.replace(db_path)
-            # The old WAL/SHM sidecars are stale relative to the freshly-restored DB; leaving them
-            # would let SQLite try to replay an unrelated WAL onto it. Remove them — init_db()
-            # re-creates fresh ones when it re-enables WAL mode.
-            for sidecar in (db_path.name + "-wal", db_path.name + "-shm"):
-                db_path.with_name(sidecar).unlink(missing_ok=True)
-            # Re-apply schema/pragmas/migrations, then drop the now-stale in-memory caches so
-            # reads reflect the restored data rather than the pre-import values.
-            settings_store.init_db()
-            settings_store.reload_cache()
+            await run_in_threadpool(_swap_restored_db)
             insights_store._KNOWN_TYPES = None
             _EXPENSIVE_READS.clear()
         finally:

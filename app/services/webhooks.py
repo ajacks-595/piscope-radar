@@ -20,7 +20,8 @@ import asyncio
 import json
 import logging
 from datetime import datetime, timezone
-from typing import Any, Union
+from typing import Any, Optional, Union
+from urllib.parse import urlparse
 
 from . import settings as settings_store
 from ._http import get_client, validate_external_url_async
@@ -71,8 +72,21 @@ def clean_endpoints(endpoints: Any) -> list[dict[str, Any]]:
 # Strong references to in-flight fire-and-forget posts. asyncio only holds a weak
 # reference to tasks created via create_task, so without this a webhook POST can be
 # garbage-collected mid-flight ("Task was destroyed but it is pending"). Tasks
-# remove themselves on completion.
+# remove themselves on completion. Capped so an outage or alert spike cannot pile
+# up unbounded background tasks against the shared HTTP pool.
+MAX_INFLIGHT = 64
 _INFLIGHT: set[asyncio.Task] = set()
+_DISCORD_MAX_CONTENT = 2000
+
+
+def _redact_url(url: str) -> str:
+    """Return scheme://host/... so bearer-equivalent tokens in webhook paths/queries
+    never hit logs."""
+    try:
+        p = urlparse(url)
+        return f"{p.scheme}://{p.netloc}/..." if p.scheme and p.netloc else "(invalid-url)"
+    except Exception:
+        return "(invalid-url)"
 
 
 def _format_text(kind: str, ac: dict[str, Any]) -> str:
@@ -111,7 +125,8 @@ def _body_for(kind_endpoint: str, message: str, ac: dict[str, Any]) -> tuple[str
     """Return (content_type, body) tailored to the endpoint flavour: a JSON-able dict,
     or plain text for ntfy."""
     if kind_endpoint == "discord":
-        return "application/json", {"content": message}
+        content = message if len(message) <= _DISCORD_MAX_CONTENT else message[:_DISCORD_MAX_CONTENT - 1] + "…"
+        return "application/json", {"content": content, "allowed_mentions": {"parse": []}}
     if kind_endpoint in ("slack", "mattermost"):
         # Mattermost incoming webhooks are Slack-payload-compatible.
         return "application/json", {"text": message}
@@ -122,21 +137,24 @@ def _body_for(kind_endpoint: str, message: str, ac: dict[str, Any]) -> tuple[str
     return "application/json", {"message": message, "aircraft": ac}
 
 
-async def _post_one(endpoint: dict[str, Any], message: str, ac: dict[str, Any]) -> None:
+async def _post_one(endpoint: dict[str, Any], message: str, ac: dict[str, Any],
+                    *, skip_validate: bool = False) -> tuple[bool, Optional[str]]:
     url = endpoint.get("url")
     kind_endpoint = (endpoint.get("kind") or "generic").lower()
     if not isinstance(url, str) or not url.startswith(("http://", "https://")):
-        return
+        return False, "Invalid URL"
+    safe_url = _redact_url(url)
     # SSRF guard — same validation the tar1090/feed URLs get. resolve=True
     # because webhook URLs are user-supplied and we post to them on demand,
     # so the DNS-rebind-to-metadata vector is worth the lookup cost here.
     # _async so the blocking getaddrinfo runs off the event loop — this fires
     # from the feed poll loop on every alert and must never stall it.
-    try:
-        await validate_external_url_async(url, resolve=True)
-    except ValueError as exc:
-        log.info("webhook to %s blocked by SSRF guard: %s", url, exc)
-        return
+    if not skip_validate:
+        try:
+            await validate_external_url_async(url, resolve=True)
+        except ValueError as exc:
+            log.info("webhook to %s blocked by SSRF guard: %s", safe_url, exc)
+            return False, f"URL blocked: {exc}"
     try:
         content_type, body = _body_for(kind_endpoint, message, ac)
         client = await get_client()
@@ -145,14 +163,19 @@ async def _post_one(endpoint: dict[str, Any], message: str, ac: dict[str, Any]) 
             headers = {
                 "Content-Type": "text/plain; charset=utf-8",
                 "Title": "PiScope Radar alert",
-                "Tags": ac.get("hex", ""),
+                "Tags": str(ac.get("hex") or ""),
             }
-            await client.post(url, content=body, headers=headers, timeout=6.0)
+            r = await client.post(url, content=body, headers=headers, timeout=6.0)
         else:
-            await client.post(url, json=body, headers={"Content-Type": content_type}, timeout=6.0)
+            r = await client.post(url, json=body, headers={"Content-Type": content_type}, timeout=6.0)
+        if 200 <= r.status_code < 300:
+            return True, None
+        log.info("webhook to %s returned HTTP %d", safe_url, r.status_code)
+        return False, f"HTTP {r.status_code}"
     except Exception as exc:
         # Webhooks failing must NEVER break the feed loop.
-        log.info("webhook to %s failed: %s", url, type(exc).__name__)
+        log.info("webhook to %s failed: %s", safe_url, type(exc).__name__)
+        return False, type(exc).__name__
 
 
 def fan_out(kind: str, ac_payload: dict[str, Any]) -> None:
@@ -175,6 +198,9 @@ def fan_out(kind: str, ac_payload: dict[str, Any]) -> None:
     except RuntimeError:
         return
     for ep in interested:
+        if len(_INFLIGHT) >= MAX_INFLIGHT:
+            log.warning("webhook in-flight cap (%d) reached — dropping %s delivery", MAX_INFLIGHT, kind)
+            return
         task = loop.create_task(_post_one(ep, message, ac_payload))
         _INFLIGHT.add(task)
         task.add_done_callback(_INFLIGHT.discard)

@@ -30,6 +30,7 @@ Security posture
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Optional
 
 from .. import settings as settings_store
@@ -40,6 +41,7 @@ log = logging.getLogger("piscope.ai.cloud_api")
 
 
 VENDORS = ("anthropic", "openai", "google", "openai_compatible")
+_GOOGLE_MODEL_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 DEFAULT_MODELS: dict[str, str] = {
     # Cheap + capable defaults — short briefs don't need flagship-tier models.
     "anthropic": "claude-haiku-4-5",
@@ -223,6 +225,9 @@ async def generate(prompt: str, *, num_predict: int = 360, temperature: float = 
             text = ((choices[0].get("message") or {}).get("content") or "").strip()
             return text or None
         else:  # google
+            if not _GOOGLE_MODEL_RE.match(model):
+                log.warning("google model rejected by charset guard: %r", model[:64])
+                return None
             r = await client.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 headers={"x-goog-api-key": key},

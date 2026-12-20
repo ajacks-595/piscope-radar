@@ -117,27 +117,34 @@
         surface: qs.get('surface'),
         text: qs.get('text'),
       };
+      var THEME_RE = /^[A-Za-z0-9]{1,32}$/;
+      var COLOR_RE = /^(#[0-9a-fA-F]{3,8}|(?:rgb|rgba|hsl|hsla)\([0-9.,%\s/+-]{3,40}\))$/;
+      var safeColor = function (v) { return typeof v === 'string' && v.length <= 48 && COLOR_RE.test(v.trim()) ? v.trim() : null; };
       window.__embed = cfg;
       root.setAttribute('data-embed', '1');
       root.setAttribute('data-embed-interactive', cfg.interactive);
-      if (cfg.theme) root.setAttribute('data-theme', cfg.theme);
+      if (cfg.theme && THEME_RE.test(cfg.theme)) root.setAttribute('data-theme', cfg.theme);
       // Stamp external theme tokens onto <html>'s style so var(--accent, …) lookups
       // pick them up before app.css loads. Mapping is from the URL-friendly token
       // names (accent/bg/surface/text) to the actual CSS variable names PiScope
       // uses internally. When `?theme=external` is also set, the data-theme block
       // in themes.css provides sane defaults for any unspecified variables.
       var s = root.style;
-      if (cfg.accent) {
-        s.setProperty('--accent', cfg.accent);
-        s.setProperty('--accent-muted', cfg.accent);
+      var cAccent = safeColor(cfg.accent);
+      if (cAccent) {
+        s.setProperty('--accent', cAccent);
+        s.setProperty('--accent-muted', cAccent);
       }
-      if (cfg.bg) {
-        s.setProperty('--bg', cfg.bg);
-        s.setProperty('--panel-bg', cfg.bg);
+      var cBg = safeColor(cfg.bg);
+      if (cBg) {
+        s.setProperty('--bg', cBg);
+        s.setProperty('--panel-bg', cBg);
       }
-      if (cfg.surface) s.setProperty('--surface-bg', cfg.surface);
-      if (cfg.text) {
-        s.setProperty('--primary-text', cfg.text);
+      var cSurface = safeColor(cfg.surface);
+      if (cSurface) s.setProperty('--surface-bg', cSurface);
+      var cText = safeColor(cfg.text);
+      if (cText) {
+        s.setProperty('--primary-text', cText);
       }
       // themeMode=auto: follow OS preference; apply once now + listen for changes.
       if (cfg.themeMode === 'auto' && window.matchMedia) {
@@ -1081,8 +1088,8 @@
             <h3>Backup &amp; restore</h3>
             <div class="field">
               <label for="setting-backup-dir">Daily auto-backup directory (server-side path)</label>
-              <input id="setting-backup-dir" type="text" placeholder="e.g. /home/pi/piscope-backups" />
-              <span class="hint">Empty = disabled. Backups run once per day; the most recent 14 are kept.</span>
+              <input id="setting-backup-dir" type="text" placeholder="e.g. /opt/piscope/backups" />
+              <span class="hint">Empty = disabled. Must be writable by the service (<code>/opt/piscope/...</code>). Backups run once per day; the most recent 14 are kept.</span>
             </div>
             <div class="field">
               <span class="field-label">Manual backup &amp; restore</span>

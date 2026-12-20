@@ -26,6 +26,7 @@ class RadarSweep {
     this.lastFrame = 0;
     this.onSnapshotChange = null;
     this.running = false;
+    this._rafId = null;
   }
 
   setVariant(variant) {
@@ -56,18 +57,24 @@ class RadarSweep {
 
   _start() {
     this.running = true;
-    requestAnimationFrame((t) => this._tick(t));
+    if (this._rafId != null) cancelAnimationFrame(this._rafId);
+    this._rafId = requestAnimationFrame((t) => this._tick(t));
   }
 
   _stop() {
     this.running = false;
+    if (this._rafId != null) {
+      cancelAnimationFrame(this._rafId);
+      this._rafId = null;
+    }
     const { ctx, canvas } = this;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
   }
 
   _tick(timestamp) {
+    this._rafId = null;
     if (!this.running) return;
-    requestAnimationFrame((t) => this._tick(t));
+    this._rafId = requestAnimationFrame((t) => this._tick(t));
 
     // CPU budget: cap repaints at ~30 fps. The radar sweep only rotates over 3-5 s, so
     // a 33 ms frame interval still looks smooth and halves canvas work on high-refresh

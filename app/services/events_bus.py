@@ -103,6 +103,11 @@ class Subscription:
             raise SubscriberLimitError(f"{MAX_SUBSCRIBERS} event-stream subscribers already connected")
         self._q: asyncio.Queue[BusEvent] = asyncio.Queue(maxsize=128)
         _subscribers.append(self._q)
+        # If a client reconnects after a server restart with a stale Last-Event-ID
+        # from the previous process lifetime (>= _next_id), resetting to 0 prevents
+        # silently dropping all live events until the counter catches up.
+        if start_after_id >= _next_id:
+            start_after_id = 0
         self._replay = [ev for ev in list(_ring) if ev.id > start_after_id]
         self._replayed_through = max(
             [start_after_id] + [ev.id for ev in self._replay])

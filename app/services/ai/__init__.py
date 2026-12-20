@@ -166,7 +166,9 @@ async def explain(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         prompt = _common.build_aircraft_prompt(payload)
         mod = _active_module()
-        assert mod is not None   # is_configured guaranteed it
+        if mod is None:
+            fut.set_result(None)
+            return {"source": "unavailable", "error": f"{provider} not configured", "provider": provider}
         result = await mod.generate(prompt)
         if result:
             result = _common.cap_response(result)

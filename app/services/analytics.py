@@ -355,39 +355,67 @@ def aircraft_history(hex_id: str) -> Optional[dict[str, Any]]:
     }
 
 
-def export_csv(kind: str) -> str:
-    """Return analytics as CSV text (analytics feature, phase 5). `kind` is
-    'daily' (per-UTC-day traffic from daily_stats) or 'sightings' (the per-(hex,
-    day) ledger). Streamed straight to a download by /api/analytics/export."""
+def _csv_safe(val: Any) -> Any:
+    """Neutralize spreadsheet formula injection (CWE-1236) on text cells."""
+    if isinstance(val, str) and val.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + val
+    return val
+
+
+def iter_export_csv(kind: str):
+    """Stream analytics CSV in ~64 KB chunks so large sighting ledgers never
+    have to sit in memory as one string on the Pi."""
+    from contextlib import closing
     import csv
     import io
     if kind not in ("daily", "sightings"):
         raise ValueError("kind must be 'daily' or 'sightings'")
     buf = io.StringIO()
     w = csv.writer(buf)
-    with _connect() as conn:
+    with closing(_connect()) as conn:
         if kind == "daily":
             w.writerow(["date", "total_polls", "unique_aircraft", "max_range_nm",
                         "emergencies", "military_seen"])
+            yield buf.getvalue()
+            buf.seek(0); buf.truncate(0)
             for r in conn.execute(
                 "SELECT date, total_polls, unique_aircraft, max_range_nm, emergencies, "
                 "military_seen FROM daily_stats ORDER BY date ASC"
             ):
-                w.writerow([r["date"], r["total_polls"], r["unique_aircraft"],
+                w.writerow([_csv_safe(r["date"]), r["total_polls"], r["unique_aircraft"],
                             r["max_range_nm"], r["emergencies"], r["military_seen"]])
+                if buf.tell() >= 65536:
+                    yield buf.getvalue()
+                    buf.seek(0); buf.truncate(0)
         else:
             w.writerow(["hex", "date", "callsign", "registration", "type_code",
                         "military", "polls", "max_alt", "min_alt", "max_gs",
                         "max_range_nm", "min_range_nm"])
+            yield buf.getvalue()
+            buf.seek(0); buf.truncate(0)
             for r in conn.execute(
                 "SELECT hex, date, callsign, registration, type_code, military, polls, "
                 "max_alt, min_alt, max_gs, max_range_nm, min_range_nm "
                 "FROM aircraft_sightings ORDER BY date ASC, hex ASC"
             ):
-                w.writerow([r["hex"], r["date"], r["callsign"], r["registration"],
-                            r["type_code"], r["military"], r["polls"], r["max_alt"],
-                            r["min_alt"], r["max_gs"], r["max_range_nm"], r["min_range_nm"]])
-    return buf.getvalue()
+                w.writerow([_csv_safe(r["hex"]), _csv_safe(r["date"]),
+                            _csv_safe(r["callsign"]), _csv_safe(r["registration"]),
+                            _csv_safe(r["type_code"]), r["military"], r["polls"],
+                            r["max_alt"], r["min_alt"], r["max_gs"],
+                            r["max_range_nm"], r["min_range_nm"]])
+                if buf.tell() >= 65536:
+                    yield buf.getvalue()
+                    buf.seek(0); buf.truncate(0)
+    tail = buf.getvalue()
+    if tail:
+        yield tail
+
+
+def export_csv(kind: str) -> str:
+    """Return analytics as CSV text (analytics feature, phase 5). `kind` is
+    'daily' (per-UTC-day traffic from daily_stats) or 'sightings' (the per-(hex,
+    day) ledger). Prefer iter_export_csv() for HTTP streaming."""
+    return "".join(iter_export_csv(kind))
 
 
 def prune_old_analytics(max_age_days: Any) -> int:

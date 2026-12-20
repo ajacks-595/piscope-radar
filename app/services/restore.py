@@ -88,7 +88,11 @@ def iter_redacted_dump(db_path: Path) -> Iterator[str]:
                 f"UPDATE settings SET value = '\"\"' WHERE key IN ({placeholders})",  # nosec B608
                 tuple(secret_keys),
             )
-            mem.commit()
+        # Webhook URLs embed bearer-equivalent tokens in their path/query
+        # (Discord/Slack/Mattermost/ntfy); strip them from exported and daily
+        # backup zips just like SECRET_KEYS.
+        mem.execute("UPDATE settings SET value = '\"[]\"' WHERE key = 'webhooks_json'")
+        mem.commit()
         yield from mem.iterdump()
 
 
@@ -233,8 +237,49 @@ def _apply_limits(conn: sqlite3.Connection) -> None:
 # A real dump's CREATE TABLE statements come from our own schema, whose defaults are
 # all literals (`DEFAULT 0`). An expression default — `DEFAULT (`…`)` — is evaluated
 # outside the authorizer's FUNCTION hook (see above), so refuse it outright.
+# Strip SQL comments first so `DEFAULT/**/(zeroblob(...))` can't evade the check.
 _EXPR_DEFAULT_RE = re.compile(r"\bDEFAULT\s*\(", re.IGNORECASE)
 _CREATE_RE = re.compile(r"^\s*CREATE\b", re.IGNORECASE)
+
+
+def _strip_sql_comments(sql: str) -> str:
+    """Replace SQL comments (`--...` and `/*...*/`) outside quoted literals with a
+    single space so token checks can't be bypassed by inserting comments between
+    keywords and punctuation (e.g. `DEFAULT/**/(zeroblob(1e8))`)."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = sql[i]
+                out.append(c)
+                i += 1
+                if c == quote:
+                    if i < n and sql[i] == quote:
+                        out.append(sql[i])
+                        i += 1
+                    else:
+                        break
+        elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+            out.append(" ")
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
+                i += 1
+            i = i + 2 if i + 1 < n else n
+            out.append(" ")
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 # Transaction control in the dump is skipped: restore runs the whole dump inside
 # one transaction of its own (one fsync instead of one per row on the SD card).
@@ -272,7 +317,8 @@ def _execute_dump(text: IO[str], scratch_path: Path) -> int:
             for stmt in iter_statements(text):
                 if _TXN_RE.match(stmt):
                     continue
-                if _CREATE_RE.match(stmt) and _EXPR_DEFAULT_RE.search(stmt):
+                clean_stmt = _strip_sql_comments(stmt)
+                if _CREATE_RE.match(clean_stmt) and _EXPR_DEFAULT_RE.search(clean_stmt):
                     raise RestoreError(f"backup SQL statement {n + 1} uses an expression "
                                        "DEFAULT, which real backups never contain")
                 try:

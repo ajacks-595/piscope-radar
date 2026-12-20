@@ -1152,7 +1152,7 @@ async function syncAirportOverlay() {
     return;
   }
   const data = await loadAirportData();
-  if (!data.length) return;
+  if (!data.length || !state.settings.airport_overlay_enabled) return;
   if (!airportLayer) {
     airportLayer = L.layerGroup();
   }
@@ -1250,12 +1250,17 @@ function refreshMapMarkers() {
     // Diff-skip: stringify everything visible into a signature and only touch the DOM
     // when the signature changes. With 600+ aircraft updating every 2 s, this drops
     // the per-tick CPU dramatically (most aircraft are unchanged from poll to poll).
-    // display_name / type_code feed the label and the accessible name, and change when
-    // enrichment backfills them — without them here those went stale.
+    // display_name / type_code / registration / route / telemetry feed the label
+    // and accessible name — include them so enrichment and route prefetches repaint.
+    const labelMode = state.settings.map_label_mode || 'off';
+    const cachedRoute = (labelMode === 'full' && ac.callsign) ? _routeCache.get(ac.callsign) : null;
+    const routeKey = cachedRoute ? `${cachedRoute.origin_iata || ''}-${cachedRoute.destination_iata || ''}` : '';
     const sig = `${ac.lat}|${ac.lon}|${ac.heading ?? 0}|${ac.altitude_band}|`
               + `${ac.is_emergency_squawk?1:0}|${ac.on_ground?1:0}|${ac.military?1:0}|`
-              + `${state.selectedHex === ac.hex?1:0}|${state.settings.map_label_mode || 'off'}|`
-              + `${ac.display_name || ''}|${ac.type_code || ''}|${ac.category || ''}|${themeEpoch}`;
+              + `${state.selectedHex === ac.hex?1:0}|${labelMode}|`
+              + `${ac.display_name || ''}|${ac.registration || ''}|${ac.type_code || ''}|`
+              + `${ac.category || ''}|${ac.altitude_baro ?? ''}|${ac.vertical_trend || ''}|`
+              + `${ac.ground_speed ?? ''}|${routeKey}|${themeEpoch}`;
     if (existing) {
       if (existing._sig !== sig) {
         existing._sig = sig;
@@ -1417,41 +1422,47 @@ function maybePrefetchRoutes() {
   if (_routePrefetchScheduled) return;
   _routePrefetchScheduled = true;
   setTimeout(async () => {
-    _routePrefetchScheduled = false;
-    const callsigns = new Set();
-    for (const ac of state.aircraft.values()) {
-      if (ac.callsign && !_routeCache.has(ac.callsign) && !_routeInFlight.has(ac.callsign)
-          && !((_routeRetryAt.get(ac.callsign) || 0) > Date.now())) {
-        callsigns.add(ac.callsign);
-      }
-    }
-    // Cap per-cycle work — at 400 aircraft we'd hammer the server otherwise.
-    const batch = [...callsigns].slice(0, 20);
-    // Bound the label route cache like the enrichment caches: a wall dashboard sees
-    // thousands of callsigns a day. Oldest entries go first (Map insertion order).
-    while (_routeCache.size > 4000) _routeCache.delete(_routeCache.keys().next().value);
-    for (const cs of batch) {
-      _routeInFlight.add(cs);
-      try {
-        const data = await fetchJsonOk(API.adsbdb(cs));
-        if (data === null) {
-          // Transient upstream failure: retry this callsign in a couple of minutes
-          // rather than caching "no route" for the rest of the session.
-          _routeRetryAt.set(cs, Date.now() + 120000);
-          if (_routeRetryAt.size > 4000) _routeRetryAt.delete(_routeRetryAt.keys().next().value);
-        } else if (data.origin_iata || data.destination_iata) {
-          _routeCache.set(cs, { origin_iata: data.origin_iata, destination_iata: data.destination_iata });
-        } else {
-          _routeCache.set(cs, null);
+    let fetched = 0;
+    try {
+      const callsigns = new Set();
+      for (const ac of state.aircraft.values()) {
+        if (ac.callsign && !_routeCache.has(ac.callsign) && !_routeInFlight.has(ac.callsign)
+            && !((_routeRetryAt.get(ac.callsign) || 0) > Date.now())) {
+          callsigns.add(ac.callsign);
         }
-      } catch (e) {
-        _routeRetryAt.set(cs, Date.now() + 120000);
-      } finally {
-        _routeInFlight.delete(cs);
       }
+      // Cap per-cycle work — at 400 aircraft we'd hammer the server otherwise.
+      const batch = [...callsigns].slice(0, 20);
+      fetched = batch.length;
+      // Bound the label route cache like the enrichment caches: a wall dashboard sees
+      // thousands of callsigns a day. Oldest entries go first (Map insertion order).
+      while (_routeCache.size > 4000) _routeCache.delete(_routeCache.keys().next().value);
+      const recordRetry = (cs) => {
+        _routeRetryAt.set(cs, Date.now() + 120000);
+        if (_routeRetryAt.size > 4000) _routeRetryAt.delete(_routeRetryAt.keys().next().value);
+      };
+      for (const cs of batch) {
+        _routeInFlight.add(cs);
+        try {
+          const data = await fetchJsonOk(API.adsbdb(cs));
+          if (data === null) {
+            recordRetry(cs);
+          } else if (data.origin_iata || data.destination_iata) {
+            _routeCache.set(cs, { origin_iata: data.origin_iata, destination_iata: data.destination_iata });
+          } else {
+            _routeCache.set(cs, null);
+          }
+        } catch (e) {
+          recordRetry(cs);
+        } finally {
+          _routeInFlight.delete(cs);
+        }
+      }
+    } finally {
+      _routePrefetchScheduled = false;
     }
     // Re-render labels for aircraft we just learned about.
-    if (batch.length) refreshMapMarkers();
+    if (fetched) refreshMapMarkers();
   }, 250);
 }
 
@@ -2309,11 +2320,13 @@ async function sendAiChat(ac) {
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
+      if (ac.hex !== state.selectedHex) return;
       _aiChatState.turns.push({ role: 'assistant', content: `(failed: ${err.detail || res.statusText})` });
       renderAiChat();
       return;
     }
     const data = await res.json();
+    if (ac.hex !== state.selectedHex) return;
     if (data.source === 'unavailable') {
       _aiChatState.turns.push({ role: 'assistant', content: `(unavailable: ${data.error || 'unknown'})` });
     } else {
@@ -2321,13 +2334,14 @@ async function sendAiChat(ac) {
     }
     renderAiChat();
   } catch (e) {
+    if (ac.hex !== state.selectedHex) return;
     _aiChatState.turns.push({ role: 'assistant', content: `(network error: ${e.message})` });
     renderAiChat();
   } finally {
     input.disabled = false;
     send.disabled = false;
     send.textContent = 'Send';
-    input.focus();
+    if (ac.hex === state.selectedHex) input.focus();
   }
 }
 
@@ -2355,10 +2369,12 @@ async function fetchExplain(ac) {
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
+      if (ac.hex !== state.selectedHex) return;
       result.innerHTML = `<p class="hint err">Explain failed: ${escapeHtml(err.detail || res.statusText)}</p>`;
       return;
     }
     const data = await res.json();
+    if (ac.hex !== state.selectedHex) return;
     if (data.source === 'unavailable') {
       result.innerHTML = `<p class="hint err">AI unavailable: ${escapeHtml(data.error || 'unknown')}</p>`;
       return;
@@ -2388,6 +2404,7 @@ async function fetchExplain(ac) {
     _aiChatState.turns = [{ role: 'assistant', content: data.text || '' }];
     renderAiChat();
   } catch (e) {
+    if (ac.hex !== state.selectedHex) return;
     result.innerHTML = `<p class="hint err">Network error: ${escapeHtml(e.message)}</p>`;
   } finally {
     btn.disabled = false;
@@ -2985,10 +3002,11 @@ async function saveSettings() {
     try { state.settings = await res.json(); } catch (e) { /* keep current */ }
   } else {
     toast('Settings save was rejected by the server');
+    return;
   }
-  await saveWebhooks();  // persist whatever's in the settings modal's webhook editor
+  const whOk = await saveWebhooks();  // persist whatever's in the settings modal's webhook editor
   applySettingsToUI();
-  closeSettings();
+  if (whOk) closeSettings();
   refreshBudget();
 }
 
@@ -3079,6 +3097,7 @@ async function syncWeatherOverlay() {
       const data = await res.json();
       const frame = (data.radar?.past || []).slice(-1)[0];
       if (!frame) return;
+      if (!state.settings.weather_overlay_enabled || weatherOverlayLayer) return;
       // Use RainViewer's 512px tiles — sharper at high zoom than the default 256px.
       // RainViewer serves data up to z12 reliably; Leaflet upscales beyond that with
       // `maxNativeZoom`, so the layer stays useful all the way to street level instead
@@ -3106,22 +3125,31 @@ function toggleWeatherOverlay() {
 }
 
 /* ---------- Traffic heatmap ----------------------------------------------- */
+let _heatmapWanted = false;
+let _heatmapToken = 0;
 async function toggleHeatmap() {
-  if (heatmapLayer) {
-    map.removeLayer(heatmapLayer);
-    heatmapLayer = null;
+  if (_heatmapWanted || heatmapLayer) {
+    _heatmapWanted = false;
+    _heatmapToken += 1;
+    if (heatmapLayer) {
+      map.removeLayer(heatmapLayer);
+      heatmapLayer = null;
+    }
     syncToggleButtons();
     return;
   }
   if (typeof L.heatLayer !== 'function') { toast('Heatmap library not loaded'); return; }
+  _heatmapWanted = true;
+  const tok = ++_heatmapToken;
   try {
     const data = await fetch(API.heatmap).then((r) => r.json());
+    if (!_heatmapWanted || tok !== _heatmapToken) return;
     const points = (data.points || []).map((p) => [p.lat, p.lon, Math.min(1, p.hits / 50)]);
-    if (!points.length) { toast('No heatmap data yet'); return; }
+    if (!points.length) { _heatmapWanted = false; toast('No heatmap data yet'); syncToggleButtons(); return; }
     heatmapLayer = L.heatLayer(points, { radius: 22, blur: 18, maxZoom: 8, max: 1.0,
       gradient: { 0.2: '#00ffaa', 0.5: '#ffd400', 0.8: '#ff7a00', 1.0: '#ff0040' } });
     heatmapLayer.addTo(map);
-  } catch (e) { console.warn('heatmap fetch failed', e); }
+  } catch (e) { _heatmapWanted = false; console.warn('heatmap fetch failed', e); }
   syncToggleButtons();
 }
 
@@ -3164,7 +3192,7 @@ function drawTerminator() {
 }
 
 /* ---------- Notes (in detail panel) --------------------------------------- */
-let noteSaveTimer = null;
+const noteSaveTimers = new Map();
 async function renderSightingHistory(hex) {
   const detail = document.getElementById('detail-content');
   if (!detail) return;
@@ -3222,15 +3250,20 @@ async function renderNoteField(hex) {
   const status = section.querySelector('.note-status');
   area.value = existing;
   area.addEventListener('input', () => {
-    clearTimeout(noteSaveTimer);
+    const prev = noteSaveTimers.get(hex);
+    if (prev) clearTimeout(prev);
     status.textContent = 'Saving…';
-    noteSaveTimer = setTimeout(async () => {
+    const val = area.value;
+    const t = setTimeout(async () => {
+      noteSaveTimers.delete(hex);
       try {
-        await fetch(API.notes(hex), { method: 'PUT', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ note: area.value }) });
+        const res = await fetch(API.notes(hex), { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ note: val }) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         status.textContent = 'Saved.';
       } catch (e) { status.textContent = 'Save failed.'; }
     }, 500);
+    noteSaveTimers.set(hex, t);
   });
 }
 
@@ -3552,7 +3585,11 @@ function renderWebhookList() {
     row.querySelector('.wh-t-feed_recovered').checked = types.includes('feed_recovered');
     row.querySelector('.wh-t-digest').checked         = types.includes('digest');
     row.querySelector('.wh-t-weekly_digest').checked  = types.includes('weekly_digest');
-    row.querySelector('.wh-remove').onclick = () => { webhooksCache.splice(idx, 1); renderWebhookList(); };
+    row.querySelector('.wh-remove').onclick = () => {
+      webhooksCache = collectWebhooks(true);
+      webhooksCache.splice(idx, 1);
+      renderWebhookList();
+    };
     row.querySelector('.wh-test').onclick = async () => {
       const url = row.querySelector('.wh-url').value.trim();
       const kind = row.querySelector('.wh-kind').value;
@@ -3560,17 +3597,19 @@ function renderWebhookList() {
       try {
         const res = await fetch(API.webhookTest, { method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url, kind }) });
-        toast(res.ok ? 'Test sent — check the destination.' : 'Test failed.');
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok !== false) toast('Test sent — check the destination.');
+        else toast(`Test failed: ${data.error || data.detail || res.statusText}`);
       } catch (e) { toast('Test failed.'); }
     };
     root.appendChild(row);
   });
 }
-function collectWebhooks() {
+function collectWebhooks(keepEmpty = false) {
   const out = [];
   document.querySelectorAll('#webhook-list .webhook-row').forEach((row) => {
     const url = row.querySelector('.wh-url').value.trim();
-    if (!url) return;
+    if (!url && !keepEmpty) return;
     out.push({
       kind: row.querySelector('.wh-kind').value,
       url,
@@ -3591,11 +3630,22 @@ function collectWebhooks() {
 }
 async function saveWebhooks() {
   const list = collectWebhooks();
-  await fetch(API.webhooks, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ webhooks: list }) });
-  webhooksCache = list;
+  try {
+    const res = await fetch(API.webhooks, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ webhooks: list }) });
+    if (!res.ok) {
+      toast('Webhook save failed');
+      return false;
+    }
+    webhooksCache = list;
+    return true;
+  } catch (e) {
+    toast('Webhook save failed');
+    return false;
+  }
 }
 function addWebhook() {
+  webhooksCache = collectWebhooks(true);
   webhooksCache.push({ kind: 'discord', url: '', label: '',
     types: ['emergency', 'military', 'watchlist', 'rare'] });
   renderWebhookList();
@@ -4071,10 +4121,10 @@ async function runDigestNow() {
       const summary = Object.entries(delivery).map(([k, v]) => `${k}: ${v}`).join(' · ');
       toast(`Digest generated · ${summary}`);
     } else {
-      toast(`Digest failed: ${escapeHtml(data.detail || res.statusText)}`);
+      toast(`Digest failed: ${data.detail || res.statusText}`);
     }
   } catch (e) {
-    toast(`Digest failed: ${escapeHtml(e.message)}`);
+    toast(`Digest failed: ${e.message}`);
   } finally {
     btn.disabled = false;
     btn.textContent = orig;

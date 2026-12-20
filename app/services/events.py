@@ -238,14 +238,25 @@ def _decode_snapshot(raw: Any) -> Optional[dict[str, Any]]:
 
 
 def snapshot_nearest(ts: float) -> Optional[dict[str, Any]]:
-    """Find the snapshot whose timestamp is closest to `ts`."""
+    """Find the snapshot whose timestamp is closest to `ts` using two O(log N)
+    indexed lookups on feed_snapshots(ts) instead of a full ABS(ts - ?) scan."""
     with _connect() as conn:
-        row = conn.execute(
-            "SELECT ts, payload FROM feed_snapshots "
-            "ORDER BY ABS(ts - ?) ASC LIMIT 1", (ts,),
+        before = conn.execute(
+            "SELECT ts, payload FROM feed_snapshots WHERE ts <= ? ORDER BY ts DESC LIMIT 1",
+            (ts,),
         ).fetchone()
-    if not row:
+        after = conn.execute(
+            "SELECT ts, payload FROM feed_snapshots WHERE ts >= ? ORDER BY ts ASC LIMIT 1",
+            (ts,),
+        ).fetchone()
+    if before is None and after is None:
         return None
+    if before is None:
+        row = after
+    elif after is None:
+        row = before
+    else:
+        row = before if abs(ts - before["ts"]) <= abs(after["ts"] - ts) else after
     payload = _decode_snapshot(row["payload"])
     if payload is None:
         return None

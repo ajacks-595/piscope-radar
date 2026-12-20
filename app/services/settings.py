@@ -882,13 +882,13 @@ def fa_budget_status() -> dict[str, Any]:
     }
 
 
-def fa_record_call(cost_cents: int = 5) -> dict[str, Any]:
-    month = _current_month()
+def fa_record_call(cost_cents: int = 5, month: Optional[str] = None) -> dict[str, Any]:
+    month = month or _current_month()
     with _connect() as conn:
         conn.execute(
             "INSERT INTO fa_budget(month, spent_cents) VALUES(?, ?) "
-            "ON CONFLICT(month) DO UPDATE SET spent_cents = spent_cents + excluded.spent_cents",
-            (month, cost_cents),
+            "ON CONFLICT(month) DO UPDATE SET spent_cents = MAX(0, spent_cents + ?)",
+            (month, max(0, cost_cents), cost_cents),
         )
         conn.commit()
     return fa_budget_status()
