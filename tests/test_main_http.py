@@ -212,18 +212,18 @@ def test_health_reports_feed_staleness(client):
     import time
     from app.services.feed import feed_service
     # Fresh poll → 200 ok.
-    feed_service.last_poll_at = time.time()
+    feed_service.last_ok_poll_at = time.time()
     r = client.get("/piscope/health")
     assert r.status_code == 200
     assert r.json()["status"] == "ok"
     # Stale poll → 503 degraded, so an uptime monitor alerts on a wedged feed.
-    feed_service.last_poll_at = time.time() - 600
+    feed_service.last_ok_poll_at = time.time() - 600
     r = client.get("/piscope/health")
     assert r.status_code == 503
     body = r.json()
     assert body["status"] == "degraded"
     assert body["last_poll_age_s"] > 30
-    feed_service.last_poll_at = 0.0   # reset for other tests
+    feed_service.last_ok_poll_at = 0.0   # reset for other tests
 
 
 def test_host_guard_on_by_default_for_fresh_install(client):
@@ -250,3 +250,15 @@ def test_saving_settings_never_locks_out_the_current_host(client):
     assert s.get("allowed_hosts") == "piscope.example.com"
     client.post("/piscope/api/settings", headers={"host": "10.0.0.231"}, json={"allowed_hosts": ""})
     assert s.get("allowed_hosts") == ""
+
+
+def test_health_degraded_when_attempt_fresh_but_ok_stale(client):
+    import time
+    from app.services.feed import feed_service
+    feed_service.last_poll_at = time.time()        # recent failed attempt
+    feed_service.last_ok_poll_at = time.time() - 600  # last good poll 10m ago
+    r = client.get("/piscope/health")
+    assert r.status_code == 503
+    assert r.json()["status"] == "degraded"
+    feed_service.last_poll_at = 0.0
+    feed_service.last_ok_poll_at = 0.0

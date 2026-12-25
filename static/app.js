@@ -239,6 +239,18 @@ class PiScopeClient {
     this.backoff = 1000;
     this.maxBackoff = 30000;
     this.alive = false;
+    this.lastFrameAt = 0;
+    this._staleTimer = setInterval(() => this._checkStale(), 5000);
+  }
+
+  _checkStale() {
+    if (!this.lastFrameAt) return;
+    const interval = Math.max(2, parseInt(state.settings?.poll_interval, 10) || 2) * 1000;
+    const limit = Math.max(15000, interval * 5);
+    if (Date.now() - this.lastFrameAt > limit && state.connectionState !== 'offline') {
+      state.connectionState = 'offline';
+      updateConnectionPill();
+    }
   }
 
   connect() {
@@ -255,6 +267,7 @@ class PiScopeClient {
       console.info('PiScope Radar WS connected');
     });
     this.ws.addEventListener('message', (ev) => {
+      this.lastFrameAt = Date.now();
       try {
         const data = JSON.parse(ev.data);
         this._handle(data);
@@ -264,6 +277,8 @@ class PiScopeClient {
     });
     this.ws.addEventListener('close', () => {
       this.alive = false;
+      state.connectionState = 'offline';
+      updateConnectionPill();
       this._scheduleReconnect();
     });
     this.ws.addEventListener('error', () => {

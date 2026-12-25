@@ -303,6 +303,8 @@ async def post_settings(request: Request, values: dict[str, Any] = Body(...)) ->
     # lookups (e.g. 403s under the old UA) get retried with the new one.
     contact_changing = "contact_url" in values and values.get("contact_url") != settings_store.get("contact_url")
     settings_store.set_many(values)
+    if "receiver_lat" in values or "receiver_lon" in values:
+        feed_service.refresh_receiver_from_settings()
     if contact_changing:
         await reset_client()
         for mod in (planespotters, hexdb, adsbdb):
@@ -1155,7 +1157,7 @@ async def dashboard_summary(
         overhead_radius_km=overhead_radius_km,
         feed_total_messages=int(snap.get("total_messages") or 0),
         feed_uptime_seconds=float(health.get("uptime_seconds") or 0.0),
-        feed_last_poll_at=snap.get("polled_at"),
+        feed_last_poll_at=snap.get("last_ok_at"),
         feed_connection_state=str(snap.get("connection_state") or "unknown"),
         daily_unique_count=int((health.get("daily") or {}).get("unique_aircraft") or 0),
         watchlist=dashboard_svc.parse_watchlist(),

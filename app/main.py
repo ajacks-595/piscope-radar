@@ -334,7 +334,7 @@ async def health() -> Response:
     import json as _json
     h = feed_service.health()
     interval = max(1, int(settings_store.get("poll_interval") or 2))
-    last_poll = feed_service.last_poll_at
+    last_poll = feed_service.last_ok_poll_at
     age = (time.time() - last_poll) if last_poll else None
     # Stale once we've missed ~5 polls (min 30 s). last_poll==0 means "still
     # starting up" — treat as ok so a monitor doesn't flap during boot.

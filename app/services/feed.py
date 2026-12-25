@@ -72,6 +72,9 @@ class FeedService:
         self.last_error: Optional[str] = None
         self.total_messages: int = 0
         self.last_poll_at: float = 0.0
+        self.last_ok_poll_at: float = 0.0
+        self._receiver_probed: bool = False
+        self._last_receiver_probe_at: float = 0.0
         self.feed_now: float = 0.0
         # Receiver health counters surfaced through /api/health and the topbar.
         self.start_time: float = time.time()
@@ -288,6 +291,7 @@ class FeedService:
             "type": "aircraft_update",
             "now": self.feed_now,
             "polled_at": self.last_poll_at,
+            "last_ok_at": self.last_ok_poll_at,
             "aircraft": [a.to_json() for a in self.aircraft.values()],
             "receiver": self.receiver,
             "connection_state": self.connection_state,
@@ -307,6 +311,7 @@ class FeedService:
             "type": "aircraft_update",
             "now": self.feed_now,
             "polled_at": self.last_poll_at,
+            "last_ok_at": self.last_ok_poll_at,
             "aircraft": [a.to_json() for a in self.aircraft.values()],
             "receiver": self.receiver,
             "connection_state": self.connection_state,
@@ -370,22 +375,32 @@ class FeedService:
             except asyncio.TimeoutError:
                 pass
 
+    def refresh_receiver_from_settings(self) -> None:
+        """Apply stored receiver_lat/receiver_lon immediately (PSCO-03)."""
+        lat = settings_store.get("receiver_lat")
+        lon = settings_store.get("receiver_lon")
+        if lat is not None and lon is not None and lat != "" and lon != "":
+            try:
+                self.receiver = {"lat": float(lat), "lon": float(lon)}
+            except (TypeError, ValueError):
+                pass
+
     async def _try_load_receiver(self) -> None:
+        self._last_receiver_probe_at = time.time()
         raw = settings_store.get("tar1090_base_url") or ""
         if not raw:
-            # Use configured receiver lat/lon if present
-            lat = settings_store.get("receiver_lat")
-            lon = settings_store.get("receiver_lon")
-            if lat and lon:
-                self.receiver = {"lat": float(lat), "lon": float(lon)}
+            self.refresh_receiver_from_settings()
+            self._receiver_probed = True
             return
         try:
             base = validate_external_url(raw).rstrip("/")
         except ValueError as exc:
             log.warning("Refusing to probe receiver.json: %s", exc)
+            self.refresh_receiver_from_settings()
             return
         client = self._client
         if client is None:   # stopped (or not started) — nothing to probe with
+            self.refresh_receiver_from_settings()
             return
         try:
             r = await client.get(f"{base}/data/receiver.json")
@@ -396,8 +411,10 @@ class FeedService:
             if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
                 self.receiver = {"lat": float(lat), "lon": float(lon)}
                 settings_store.set_many({"receiver_lat": float(lat), "receiver_lon": float(lon)})
+                self._receiver_probed = True
         except Exception as exc:
             log.info("receiver.json probe failed (will rely on configured location): %s", exc)
+            self.refresh_receiver_from_settings()
 
     async def _fetch_one(self, name: str, url: str, *, kind: str) -> list[dict[str, Any]]:
         """Fetch a single source. Tracks per-feed status."""
@@ -502,9 +519,12 @@ class FeedService:
         # surface an empty store (with proper emergency_resolved events) once the
         # outage is sustained. `_last_any_feed_ok_at` is tracked here, not in the
         # watchdog, so this works even with the watchdog disabled.
+        if not self._receiver_probed and (now_ts - self._last_receiver_probe_at) >= 30:
+            await self._try_load_receiver()
         any_ok = any(self.feed_status.get(name, {}).get("ok") for name, _, _ in feeds)
         if any_ok:
             self._last_any_feed_ok_at = now_ts
+            self.last_ok_poll_at = now_ts
         elif feeds:
             if (now_ts - self._last_any_feed_ok_at) > 60 and (self.aircraft or self.trails):
                 self._expire_all_aircraft(now_ts)
